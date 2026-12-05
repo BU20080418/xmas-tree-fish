@@ -112,6 +112,14 @@ export const CONFIG = {
         lumaSampleEvery: 20,
         // BLACK_FRAME 下把 HandLandmarker 降到 2fps（500ms 一次），省电省 GPU
         blackFrameDetectIntervalMs: 500,
+
+        // 送进模型的画面宽度上限。相机 1280×720 直接丢给 MediaPipe，每帧要
+        // 上传约 3.7MB 纹理，模型内部再缩到 256——先缩到 640 宽，上传量降到
+        // 1/4，检测延迟跟着降（实测 GPU delegate 下 p50 11.1→9.8ms，见 _diag/perf_final_640.json）。
+        detectInputWidth: 640,
+        // 推理频率上限（Hz）。相机 30fps 时不必帧帧推理：26Hz 仍有 38ms 的
+        // 响应粒度，握拳/摊掌/捏合感觉不出来，但每秒钟省下 4 次同步阻塞。
+        detectMaxHz: 26,
     },
 };
 

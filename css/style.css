@@ -121,11 +121,16 @@ h1 {
     text-transform: uppercase;
     letter-spacing: 2px;
     font-size: 10px;
-    transition: all 0.4s;
+    /* 只过渡真正会变的属性：以前的 transition: all 0.4s 会把 letter-spacing、
+       阴影、边框宽度一起纳入过渡，每帧都要重排 + 重绘 */
+    transition: background-color 0.28s ease, border-color 0.28s ease,
+                color 0.28s ease, transform 0.18s ease;
     display: flex;
     align-items: center;
     justify-content: center;
-    backdrop-filter: blur(5px);
+    /* 原来这里有一层 backdrop-filter: blur(5px)。按钮浮在每帧都在变的 WebGL 画布上，
+       模糊底色必须逐帧重新采样，30 个控件就是 30 次全屏模糊；改成实色半透明后
+       视觉几乎无差别，省掉整条采样链路（实测见 _diag/e2e_v11_ab2.mjs） */
     min-width: 120px;
 }
 
@@ -190,10 +195,9 @@ input[type='file'] {
     overflow: hidden;
     pointer-events: none;
     z-index: 50;
-    /* 不再是纯黑：#000 在深色场景里像块补丁，改成能透出背景的深蓝 + 轻毛玻璃 */
-    background: rgba(6, 10, 20, 0.55);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
+    /* 不再是纯黑：#000 在深色场景里像块补丁，改成能透出背景的深蓝。
+       不用毛玻璃 —— 这块正压在一直在变的 WebGL 画面上，每帧重新采样不划算 */
+    background: rgba(6, 10, 20, 0.62);
     transition: opacity 0.5s ease;
 }
 
@@ -302,8 +306,9 @@ body.cam-attention #cam-select { opacity: 1; }
     padding: 8px 10px;
     border: 1px solid rgba(212, 175, 55, 0.22);
     border-radius: 4px;
-    background: rgba(5, 13, 26, 0.78);
-    backdrop-filter: blur(6px);
+    background: rgba(5, 13, 26, 0.86);
+    /* 状态条现在每改一次字就重绘一行，底下又是不停变的 3D 画面：
+       去掉 backdrop 模糊，把底色提纯到 0.86 保证可读 */
     font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
     font-size: 11px;
     line-height: 1.55;
@@ -668,10 +673,8 @@ body.webcam-off #status-panel {
     margin: auto;           /* 配合 overflow-y:auto，卡片矮时仍然居中 */
     border: 1px solid rgba(212, 175, 55, 0.35);
     border-radius: 6px;
-    background: rgba(10, 16, 28, 0.92);
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: rgba(10, 16, 28, 0.96);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     text-align: center;
     animation: card-rise 0.45s cubic-bezier(0.2, 0.7, 0.3, 1) both;
 }
@@ -881,11 +884,9 @@ body.webcam-off #status-panel {
     border-radius: 999px;
     /* 悬停大图时这组按钮压在亮照片上：底色要够实、不要靠半透明，
        原来 opacity .42 + 62% 底 在圣诞树/照片上直接糊成一片读不出来 */
-    background: rgba(6, 9, 15, 0.9);
+    background: rgba(6, 9, 15, 0.94);
     border: 1px solid rgba(212, 175, 55, 0.55);
-    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.5);
     opacity: 1;
     transition: opacity 0.18s ease;
 }
@@ -1022,12 +1023,10 @@ body.ui-hidden-all #photo-nav { display: none; }
         justify-content: stretch;
         gap: 6px;
         padding: 10px;
-        background: rgba(5, 13, 26, 0.94);
+        background: rgba(5, 13, 26, 0.96);
         border: 1px solid rgba(212, 175, 55, 0.38);
         border-radius: 10px;
-        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
         z-index: 26;
     }
 
@@ -1153,16 +1152,14 @@ body.ui-hidden-all #photo-nav { display: none; }
     justify-content: center;
     border-radius: 12px;
     border: 1px solid rgba(212, 175, 55, 0.45);
-    background: rgba(10, 14, 20, 0.6);
+    background: rgba(10, 14, 20, 0.72);
     color: #f3dfa8;
     font-family: inherit;
     font-size: 17px;
     line-height: 1;
     cursor: pointer;
     opacity: 0.5;
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
-    transition: opacity 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+    transition: opacity 0.18s ease, background-color 0.18s ease, border-color 0.18s ease;
 }
 
 #side-tools:hover .tool-btn,
@@ -1758,11 +1755,9 @@ h1[data-ready="false"],
 .upload-btn {
     position: relative;
     border-radius: 10px;
-    background: rgba(12, 20, 34, 0.62);
+    background: rgba(12, 20, 34, 0.78);
     border: 1px solid rgba(212, 175, 55, 0.34);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    transition: color 0.28s ease, background 0.28s ease,
+    transition: color 0.28s ease, background-color 0.28s ease,
                 border-color 0.28s ease, transform 0.18s ease, opacity 0.28s ease;
 }
 
@@ -1808,14 +1803,10 @@ h1[data-ready="false"],
     transform: scale(0.96);
 }
 
-/* 面板统一：同样的玻璃、同样的 12px 圆角 */
-#code-panel,
-#status-info,
-#photo-nav,
-.onboarding-card {
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-}
+/* 面板统一：同样的 12px 圆角。
+   这里原本是一层全屏 backdrop-filter: blur(10px) —— 覆盖 4 个面板，
+   每次重绘都要把底下 3D 画面重新采样模糊一遍。改成各面板自己的实色半透明底之后
+   视觉一致，省掉整条采样链路（为什么撤：_diag/e2e_v11_ab2.mjs 的 A/B 数据） */
 
 #code-panel,
 #photo-nav {

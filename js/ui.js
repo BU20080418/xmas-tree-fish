@@ -26,6 +26,8 @@ let debugEl = null;
 let onboardingEl = null;
 /** 最近一次状态（引导卡里的摄像头状态行要跟着它走） */
 let lastStatus = { tone: 'hint', title: '正在连接摄像头…', action: '' };
+/** setStatus 的去重键：文本+语气+结论+亮度，全一样就不再重建 DOM */
+let lastStatusKey = '';
 /** 打开引导前的焦点，关闭时还回去 */
 let onboardingOpener = null;
 
@@ -708,6 +710,7 @@ function onKeyDown(e) {
         case 'd':
             // 手势调试数值默认藏起来，需要调阈值时按 D 打开
             document.body.classList.toggle('debug-visible');
+            flushDebug();
             break;
         case 't':
         case 's':
@@ -728,7 +731,16 @@ function onKeyDown(e) {
  */
 export function setStatus(text, opts) {
     if (!statusEl) return;
-    renderStatus(describeStatus(String(text ?? '').trim(), opts));
+    const raw = String(text ?? '').trim();
+    // 同样的文本 + 同样的语气 + 同样的结论就跳过：状态条重排一次要重建 4-6 个节点，
+    // 手势线程在「没手 / 正在识别」期间会反复报同一句，没必要每帧重搭一遍。
+    const toneHint = typeof opts === 'string' ? opts : (opts && opts.tone) || '';
+    const reason = opts && typeof opts === 'object' ? opts.reason || '' : '';
+    const luma = opts && typeof opts === 'object' ? (opts.luma ?? '') : '';
+    const key = raw + '|' + toneHint + '|' + reason + '|' + luma;
+    if (key === lastStatusKey) return;
+    lastStatusKey = key;
+    renderStatus(describeStatus(raw, opts));
 }
 
 /** 当前状态的原始结论，调试与握手用。 */
@@ -737,8 +749,32 @@ export function getStatus() {
 }
 
 /** 手势原始数值，只有按过 D 才可见。 */
+let lastDebugText = '';
+let debugDirty = false;
+
+/**
+ * 调试数值：gestures.js 在「没检测到手」的每一帧都会调一次（约 30 次/秒）。
+ * 以前每次都写 textContent，就算面板是 display:none，也会触发一次样式重算。
+ * 现在：文本没变直接返回；面板藏起来时只记脏，等按 D 打开再补一次。
+ */
 export function setDebug(text) {
-    if (debugEl) debugEl.textContent = text;
+    if (!debugEl) return;
+    const next = String(text ?? '');
+    if (next === lastDebugText) return;
+    lastDebugText = next;
+    if (!document.body.classList.contains('debug-visible')) {
+        debugDirty = true;
+        return;
+    }
+    debugEl.textContent = next;
+    debugDirty = false;
+}
+
+/** 面板刚被打开时把最后一帧数值补上（否则要等到下一帧识别才有字）。 */
+function flushDebug() {
+    if (!debugEl || !debugDirty) return;
+    debugEl.textContent = lastDebugText;
+    debugDirty = false;
 }
 
 /* ---------- 开场：标题卡 + HUD 依次入场 ----------

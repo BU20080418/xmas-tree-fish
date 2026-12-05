@@ -343,10 +343,10 @@ function animate() {
 
         updateStar();
         updateGarland();
-        updatePhotoFrames();
-        // updatePhotoView();
-
+        // controls.update() 必须在照片之前：悬停照片要 lookAt(camera)，
+        // 用上一帧的相机姿态会让拖视角时照片慢半拍。
         controls.update();
+        updatePhotoFrames();
     }
 
     // 手动 reset + 帧尾读总量：否则 renderer.info 只反映最后一个后处理 pass

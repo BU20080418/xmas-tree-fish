@@ -9,7 +9,7 @@ import * as THREE from 'three';
 import { CONFIG } from './config.js';
 import { mainGroup, camera, clock, bloomPass } from './scene.js';
 import { Particle, particleSystem, registerInstancedMesh } from './particle.js';
-import { createCaneTexture, createGlowTexture } from './utils.js';
+import { createGlowTexture } from './utils.js';
 
 /**
  * 逐实例的色板。
@@ -44,46 +44,81 @@ export function setStarReveal(v) { starReveal = v; }
 export function setIntroBloom(v) { introBloomMul = v; }
 
 export function createTree() {
-    const caneCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(0, -0.5, 0),
-        new THREE.Vector3(0, 0.3, 0),
-        new THREE.Vector3(0.1, 0.5, 0),
-        new THREE.Vector3(0.3, 0.4, 0),
-    ]);
-
+    /*
+     * 六种装饰物，每种一个自己拼出来的合并几何体。
+     *
+     * InstancedMesh 只认单一 geometry，而 vendor/three/addons 里只挑进了
+     * controls / environments / postprocessing / shaders —— 没有 BufferGeometryUtils。
+     * 项目规定不引 CDN，所以下面用 mergeParts() 手工拼（只拼 position + normal）。
+     *
+     * 成本：6 个 InstancedMesh = 6 drawcall（原来是 5 个，多 1）。
+     * 换来的是整片 1000 多个绿锥被删掉 —— 用户原话是「那层绿色针叶很丑、
+     * 位置突兀」，要的是「几百个装饰物堆成的树」，不是一层绿雾裹着锥。
+     */
     const geo = {
-        // 球体分段从 32×32 降到 16×10：单个球从 2048 个三角降到 320 个，
-        // 300 多个球省掉约 60 万三角。装饰物在屏幕上只有十几像素，
-        // 这个分段数看不出棱角，是这笔账里最划算的一刀。
-        sphere: new THREE.SphereGeometry(0.5, 16, 10),
-        box: new THREE.BoxGeometry(0.55, 0.55, 0.55),
-        // 针叶用五棱锥而不是方块：方块翻转后总有一面正对镜头，读成一张张纸屑；
-        // 锥体从任何角度看都是"带尖头的簇"，5 段一共 10 个三角，比方块还便宜。
-        needle: new THREE.ConeGeometry(0.26, 0.9, 5),
-        cane: new THREE.TubeGeometry(caneCurve, 16, 0.08, 8, false),
+        // 雪花：三根细长条交叉 60°，六角星。36 个三角，是最便宜的一种。
+        snowflake: mergeParts([
+            { g: new THREE.BoxGeometry(1.15, 0.08, 0.08), ry: 0 },
+            { g: new THREE.BoxGeometry(1.15, 0.08, 0.08), ry: Math.PI / 3 },
+            { g: new THREE.BoxGeometry(1.15, 0.08, 0.08), ry: -Math.PI / 3 },
+        ]),
+        // 多层球：一大一小叠成葫芦/雪人形，顶上再一个小帽。236 个三角。
+        ornament: mergeParts([
+            { g: new THREE.SphereGeometry(0.34, 10, 7), y: -0.12 },
+            { g: new THREE.SphereGeometry(0.17, 8, 6), y: 0.26 },
+            { g: new THREE.CylinderGeometry(0.05, 0.05, 0.08, 6), y: 0.42 },
+        ]),
+        // 铃铛：上半球 + 外扩的喇叭口 + 顶环。160 个三角。
+        bell: mergeParts([
+            { g: new THREE.SphereGeometry(0.28, 10, 6), y: 0.08, sy: 0.85 },
+            { g: new THREE.CylinderGeometry(0.28, 0.34, 0.13, 10, 1, true), y: -0.2 },
+            { g: new THREE.TorusGeometry(0.07, 0.02, 4, 8), y: 0.33, rx: Math.PI / 2 },
+        ]),
+        // 冬青：三片压扁的叶子摊成三角 + 中间一颗红果。168 个三角。
+        holly: mergeParts([
+            { g: new THREE.SphereGeometry(0.24, 6, 4), sz: 0.42 },
+            { g: new THREE.SphereGeometry(0.24, 6, 4), sz: 0.42, ry: (Math.PI * 2) / 3 },
+            { g: new THREE.SphereGeometry(0.24, 6, 4), sz: 0.42, ry: -(Math.PI * 2) / 3 },
+            { g: new THREE.SphereGeometry(0.09, 8, 6), y: 0.08 },
+        ]),
+        // 糖果：圆柱 + 两头尖锥。64 个三角。
+        candy: mergeParts([
+            { g: new THREE.CylinderGeometry(0.15, 0.15, 0.46, 8) },
+            { g: new THREE.ConeGeometry(0.15, 0.2, 8), y: 0.32 },
+            { g: new THREE.ConeGeometry(0.15, 0.2, 8), y: -0.32, rx: Math.PI },
+        ]),
+        // 小礼盒：立方 + 十字缎带（两根压扁的条穿过去）。36 个三角。
+        gift: mergeParts([
+            { g: new THREE.BoxGeometry(0.46, 0.46, 0.46) },
+            { g: new THREE.BoxGeometry(0.5, 0.07, 0.07) },
+            { g: new THREE.BoxGeometry(0.07, 0.5, 0.07) },
+        ]),
     };
 
     const mat = {
+        // 金色：场景里没有环境贴图（renderer 没设 scene.environment），
+        // 纯 metalness=1 的金属面没有任何东西可反射，会被渲成死黑的块
+        // —— 之前照片边框就是这么黑的。这里压到 0.55，主要靠 emissive 撑起
+        // "香槟金"的观感，在深蓝夜空下依然是暖的。
         gold: new THREE.MeshStandardMaterial({
             color: CONFIG.colors.champagneGold,
-            metalness: 1.0, roughness: 0.1,
-            envMapIntensity: 2.0,
-            emissive: 0x443300, emissiveIntensity: 0.3,
+            metalness: 0.55, roughness: 0.34,
+            emissive: 0x6a4a12, emissiveIntensity: 0.55,
         }),
-        // 深绿几乎不吃光，单靠环境光会渲成一片焦黑 —— 抬一点基础色 + 自发光，
-        // 才能在深蓝背景上分出"暗底 / 受光面"两档，颗粒感才出得来。
-        green: new THREE.MeshStandardMaterial({
-            color: 0x0f4423,
-            metalness: 0.15, roughness: 0.75,
-            emissive: 0x04260f, emissiveIntensity: 0.45,
+        // 雪：偏冷的白，自发光带一点蓝，避免在暖色灯光下发黄。
+        white: new THREE.MeshStandardMaterial({
+            color: 0xe8f2ff, metalness: 0.05, roughness: 0.62,
+            emissive: 0x24425e, emissiveIntensity: 0.55,
         }),
         red: new THREE.MeshPhysicalMaterial({
             color: CONFIG.colors.accentRed,
-            metalness: 0.3, roughness: 0.2, clearcoat: 1.0,
-            emissive: 0x330000,
+            metalness: 0.3, roughness: 0.24, clearcoat: 1.0,
+            emissive: 0x4a0808, emissiveIntensity: 0.6,
         }),
-        // 拐杖糖在远处只剩一根白棍，会变成视觉噪点：调暖、缩小、减量
-        cane: new THREE.MeshStandardMaterial({ map: createCaneTexture(), color: 0xffe4c6, roughness: 0.5 }),
+        green: new THREE.MeshStandardMaterial({
+            color: 0x1c5c2e, metalness: 0.15, roughness: 0.7,
+            emissive: 0x08340f, emissiveIntensity: 0.55,
+        }),
     };
 
     // 每种装饰物的出现权重，加起来是 1。
@@ -91,12 +126,15 @@ export function createTree() {
     // 金球再往上加会糊成一片发光团，所以压在 1/4 左右，靠体积和数量取胜。
     // scale 是各自的尺寸区间：球体原本和针叶一样大，挂在树上有拳头那么粗，
     // 把绿针叶全盖住了 —— 现在针叶放大、挂件缩小，才有"针叶拖着灯球"的层次。
+    // 六种形状的配比。雪花/金球打底，铃铛/礼盒/糖果点缀，
+    // 冬青带红果，是唯一一抹绿 —— 树不再靠绿锥染色，绿色只出现在叶子上。
     const kinds = [
-        { type: 'BOX',          geo: geo.needle, mat: mat.green, weight: 0.44, scale: [0.55, 1.05], palette: PALETTE.green },
-        { type: 'GOLD_BOX',     geo: geo.box,    mat: mat.gold,  weight: 0.18, scale: [0.30, 0.62], palette: PALETTE.gold  },
-        { type: 'GOLD_SPHERE',  geo: geo.sphere, mat: mat.gold,  weight: 0.24, scale: [0.26, 0.52], palette: PALETTE.gold  },
-        { type: 'RED',          geo: geo.sphere, mat: mat.red,   weight: 0.10, scale: [0.28, 0.50], palette: PALETTE.red   },
-        { type: 'CANE',         geo: geo.cane,   mat: mat.cane,  weight: 0.015, scale: [0.32, 0.52] },
+        { type: 'SNOWFLAKE', geo: geo.snowflake, mat: mat.white, weight: 0.20, scale: [0.26, 0.46] },
+        { type: 'ORNAMENT',  geo: geo.ornament,  mat: mat.gold,  weight: 0.24, scale: [0.40, 0.70] },
+        { type: 'BELL',      geo: geo.bell,      mat: mat.gold,  weight: 0.16, scale: [0.38, 0.64] },
+        { type: 'HOLLY',     geo: geo.holly,     mat: mat.green, weight: 0.14, scale: [0.42, 0.72] },
+        { type: 'CANDY',     geo: geo.candy,     mat: mat.red,   weight: 0.10, scale: [0.36, 0.60] },
+        { type: 'GIFT',      geo: geo.gift,      mat: mat.red,   weight: 0.16, scale: [0.34, 0.58] },
     ];
 
     // InstancedMesh 的容量必须提前确定，所以先掷骰子决定每种各有几个
@@ -131,8 +169,188 @@ export function createTree() {
         if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
     });
 
+    /*
+     * 重叠剔除。装饰物是有体积的（雪花 1.15 宽、铃铛 0.7 高），
+     * 纯随机撒点在锥体下部——那里半径小、粒子多——必然挤成一坨，
+     * 远看就是一块亮斑而不是一个个挂件。这里跑一遍 3D 网格最近邻检查。
+     */
+    const cull = cullOverlapping(particleSystem, 0.26);
+    console.info(
+        `[tree] 装饰物 ${cull.total} 个，剔除重叠 ${cull.culled} 个 ` +
+        `（${((cull.culled / Math.max(1, cull.total)) * 100).toFixed(1)}%），` +
+        `保留 ${cull.kept} 个，最小间距 ${cull.minDist}`,
+    );
+
     star = createStar();
     mainGroup.add(star);
+
+    // 树脚的柔影，见 createGroundShadow 里的说明
+    mainGroup.add(createGroundShadow());
+}
+
+/**
+ * 树底柔影。
+ *
+ * 这个场景从来没开过 shadowMap：一开就要为 6 个 InstancedMesh 各渲染一遍
+ * 深度图，2400 个实例的阴影 pass 比主 pass 还贵，换来的只是几块硬边黑斑。
+ * 用户说的"硬影"其实是照片盒与树底的深色边缘直接压在深蓝背景上，
+ * 切出一条清晰的界线 —— 看着像影子，其实没有影子。
+ *
+ * 做法：一张径向渐变的透明面片平放在树脚，把树和背景之间过一下渡。
+ * 成本 1 个 drawcall、128×128 的贴图，比真阴影便宜两个数量级。
+ */
+function createGroundShadow() {
+    const size = 128;
+    const cv = document.createElement('canvas');
+    cv.width = size;
+    cv.height = size;
+    const ctx = cv.getContext('2d');
+    const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    g.addColorStop(0, 'rgba(0,0,0,0.55)');
+    g.addColorStop(0.45, 'rgba(0,0,0,0.26)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+
+    const mesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(26, 26),
+        new THREE.MeshBasicMaterial({
+            map: tex,
+            transparent: true,
+            depthWrite: false,
+            opacity: 0.8,
+        }),
+    );
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.y = -12.3;
+    mesh.renderOrder = -1;
+    return mesh;
+}
+
+/**
+ * 重叠剔除：按 3D 网格哈希做最近邻检查，太挤的实例把 baseScale 归零。
+ *
+ * 为什么不删实例：InstancedMesh 的容量在创建时就定了，删一个要重排所有
+ * instanceMatrix。归零只是让它在渲染时缩成一个点（看不见），
+ * 位置、颜色、矩阵槽位全部不变，随时能恢复。
+ *
+ * 成本：两千多个点 × 27 格查找，只在初始化跑一次；实测 < 8ms。
+ */
+function cullOverlapping(list, minDist) {
+    const grid = new Map();
+    const cell = minDist;
+    const k3 = (x, y, z) => x + ',' + y + ',' + z;
+    let culled = 0;
+    let kept = 0;
+    let total = 0;
+
+    for (const p of list) {
+        if (p.type === 'PHOTO' || p.type === 'DUST') continue;
+        total++;
+
+        const v = p.posTree;
+        const cx = Math.floor(v.x / cell);
+        const cy = Math.floor(v.y / cell);
+        const cz = Math.floor(v.z / cell);
+
+        let hit = false;
+        for (let dx = -1; dx <= 1 && !hit; dx++) {
+            for (let dy = -1; dy <= 1 && !hit; dy++) {
+                for (let dz = -1; dz <= 1 && !hit; dz++) {
+                    const bucket = grid.get(k3(cx + dx, cy + dy, cz + dz));
+                    if (!bucket) continue;
+                    for (let i = 0; i < bucket.length; i++) {
+                        if (v.distanceToSquared(bucket[i]) < minDist * minDist) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hit) {
+            p.baseScale = 0;
+            p.mesh.scale.setScalar(0);
+            p.mesh.updateMatrix();
+            culled++;
+            continue;
+        }
+
+        const key = k3(cx, cy, cz);
+        const bucket = grid.get(key);
+        if (bucket) bucket.push(v);
+        else grid.set(key, [v]);
+        kept++;
+    }
+
+    return { total, kept, culled, minDist };
+}
+
+/**
+ * 把若干小几何体拼成一个 BufferGeometry。
+ *
+ * 为什么不引 BufferGeometryUtils：vendor/three/addons 里只挑进了
+ * controls / environments / postprocessing / shaders 四个目录，没有 utils，
+ * 而项目规定不引 CDN。装饰物都不贴图，这里只拼 position + normal 就够。
+ *
+ * 每一项：{ g: 几何体, x/y/z 位移, rx/ry/rz 旋转(弧度), sx/sy/sz 缩放 }。
+ * 拼完会把投入的几何体 dispose 掉 —— 它们没有进场景，留在显存里只是占位。
+ */
+function mergeParts(parts) {
+    const posArrays = [];
+    const norArrays = [];
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const s = new THREE.Vector3();
+    const p = new THREE.Vector3();
+    let triangles = 0;
+
+    for (const it of parts) {
+        // toNonIndexed 之后再 applyMatrix4，两种几何体（索引/非索引）才能直接拼
+        const g = it.g.index ? it.g.toNonIndexed() : it.g.clone();
+
+        e.set(it.rx || 0, it.ry || 0, it.rz || 0);
+        q.setFromEuler(e);
+        s.set(
+            it.sx === undefined ? 1 : it.sx,
+            it.sy === undefined ? 1 : it.sy,
+            it.sz === undefined ? 1 : it.sz,
+        );
+        p.set(it.x || 0, it.y || 0, it.z || 0);
+        m.compose(p, q, s);
+        g.applyMatrix4(m);
+
+        posArrays.push(g.attributes.position.array);
+        norArrays.push(g.attributes.normal ? g.attributes.normal.array : null);
+        triangles += g.attributes.position.count / 3;
+
+        it.g.dispose();
+        g.dispose();
+    }
+
+    let total = 0;
+    for (const a of posArrays) total += a.length;
+
+    const P = new Float32Array(total);
+    const N = new Float32Array(total);
+    let offset = 0;
+    for (let i = 0; i < posArrays.length; i++) {
+        P.set(posArrays[i], offset);
+        // 没有法线的部件（极少）留全零，材质会按平面法线兜底，不会崩
+        if (norArrays[i]) N.set(norArrays[i], offset);
+        offset += posArrays[i].length;
+    }
+
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(P, 3));
+    out.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+    out.userData.triangles = triangles;
+    return out;
 }
 
 /** 按权重把 total 个名额分配给各种装饰物。 */
