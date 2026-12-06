@@ -81,12 +81,6 @@ const FRAME_MAT = new THREE.MeshStandardMaterial({
     emissiveIntensity: 0.28,
 });
 
-const BACK_MAT = new THREE.MeshBasicMaterial({
-    // 背板用不受光的 Basic 材质：它永远朝外、照不到主光，
-    // Standard 材质在背面就是一块灰土黄；Basic 给个香槟金，从任何角度看都像同一块金属。
-    color: 0xb98a3c,
-});
-
 let layoutQueued = false;
 
 export function initPhotos() {
@@ -277,16 +271,9 @@ export function addPhotoToScene(texture, meta = null) {
 
     // 背板：跟相框同一份材质（香槟金 + 微弱自发光），挡住从背后露出来的画面。
     // 法线绕 Y 转 180°，朝后；z 压在框体背面上一点，避免和框体共面闪烁。
-    // 背板材质：金框的克隆，自发光抬高一点 —— 背面朝外、照不到主光，
-    // 直接用框体材质会渲成一块土黄色哑光板，跟正面的香槟金不是一种东西。
-    // 尺寸取 1.02 倍：正好压在框体内孔边缘下面，不会在内孔边上留一圈头发丝宽的缝。
-    // z 必须贴在框体背面（ExtrudeGeometry 从 z=0 挤到 z=0.06，所以背面就是 0），
-    // 之前写成 -0.028 就悬在框后面 2.8mm，侧着看能看见一条缝。
-    const back = new THREE.Mesh(new THREE.PlaneGeometry(width * 1.02, height * 1.02), BACK_MAT);
+    const back = new THREE.Mesh(new THREE.PlaneGeometry(width, height), FRAME_MAT);
     back.rotation.y = Math.PI;
-    // -0.0015 而不是 0：0 会跟框体背面严格共面（ExtrudeGeometry 背面就在 z=0），
-    // 深度值一样时谁压谁看绘制顺序，转视角会闪出一条抖动的金边。
-    back.position.z = -0.0015;
+    back.position.z = -0.0015;   // 贴回框背 1.5mm：0 会与框背面 z-fight，-0.028 会露出 2.8mm 的缝
 
     const group = new THREE.Group();
     group.add(frame, photo, back);
@@ -613,12 +600,6 @@ function easeInOutQuad(t) {
  */
 export function burstPhoto(index) {
     try {
-        // 开场演出期间不接飞出：手势在 loadInitialPhotos 之前就已启动，
-        // 开场这 3.2 秒里随便捏一下，照片就会盖在开场动画上面飞出来。
-        // data-intro 由 ui.initIntro 在收到 xmas:intro-done 时改成 'done'，
-        // 所以这里的门禁和开场结束几乎同时放开，不会多挡一帧。
-        if (document.documentElement.getAttribute('data-intro') === 'on') return -1;
-
         const photos = getPhotoSpots();
         if (!photos.length) return -1;
 
@@ -646,10 +627,9 @@ export function burstPhoto(index) {
             startPos: (cur && cur.startPos) ? cur.startPos : p.mesh.position.clone(),
             startQuat: (cur && cur.startQuat) ? cur.startQuat : p.mesh.quaternion.clone(),
             // 基线只认创建时记死的 0.8，不读当前 mesh.scale（会被中途打断的飞行带偏）
-            startScale: p.mesh.userData.baseScale ?? ((cur && cur.startScale) ?? PHOTO_BASE_SCALE),
+            startScale: p.mesh.userData.baseScale ?? ((cur && cur.startScale) || 0.8),
             // 悬停目标尺寸按相机现算：换窗口大小/竖屏时下一次飞出就用新值
             hoverScale: fitHoverScale(camera),
-            aspect: camera.aspect,
             fromPos: p.mesh.position.clone(),
             fromQuat: p.mesh.quaternion.clone(),
             fromScale: p.mesh.scale.x,
@@ -698,9 +678,6 @@ export function returnPhotos(keep) {
             // keep：正在切到的那一张不要被顺手收回去（否则切图瞬间新旧两张一起飞）
             if (keep && p === keep) continue;
             const st = p.flight;
-            // 已经在归位途中的不要重置：连续摊掌/连点「收回照片」时，
-            // 原实现会把 760ms 的归位曲线反复按回 t=0，照片看起来卡在半路。
-            if (st.phase === 'back') continue;
             st.phase = 'back';
             st.t = 0;
             st.dur = FLIGHT_BACK_MS;
@@ -737,12 +714,7 @@ function updatePhotoFlights(dt) {
             st.hoverT += dt;
             const ht = st.hoverT;
 
-            // 尺寸基准在起飞时算好；只有宽高比变了（转屏 / 拖窗口改比例）才重算一次，
-            // 每帧都不重算 —— 否则拖窗口时照片会跟着抖。
-            if (camera.aspect !== st.aspect) {
-                st.aspect = camera.aspect;
-                st.hoverScale = fitHoverScale(camera);
-            }
+            // 尺寸锁在起飞时算好的值：窗口在悬停期间被拖动也不会忽大忽小
             if (st.hoverScale) mesh.scale.setScalar(st.hoverScale);
 
             // 位置：0.03 量级微漂（在 dist 9.5 处约合屏宽 0.3%，肉眼几乎不位移）

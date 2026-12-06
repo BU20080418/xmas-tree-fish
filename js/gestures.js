@@ -177,97 +177,16 @@ function emitGestureState(state, reason) {
 // lowStreak 记「连续几次采样偏黑」，since 记这串偏黑是从什么时候开始的（墙钟）
 const lumaWatch = { lowStreak: 0, since: -1 };
 // BLACK_FRAME 下把检测降到 2fps，亮度采样照常跑（否则永远发现不了恢复）
-const detectGate = { slow: false, last: 0 };
-// 推理限频：上次真正跑 detectForVideo 的时刻（毫秒）
-let lastDetectAt = 0;
-// 缩放后的检测帧：视频 → 640 宽 canvas → 模型。复用它测光，省一次视频回读。
-const detectFrame = { canvas: null, ctx: null, ready: false };
+const detectGate = { slow: false, last: 0, runAt: 0, intervalMs: 1000 / 12, hasHand: false };
 
-/* ---------------- 只给本机测试用的 URL 开关 ----------------
- * 默认值一个都不改；这两个开关是为了在 _diag 里做 A/B，不写死在代码里：
- *   ?detectw=1280   覆盖送进模型的画面宽度（0 = 不缩放，直接送 video，用来量收益）
- *   ?cpufallback=0  关掉 GPU→CPU 自动回退：无头浏览器没有手，会被误判成
- *                   「GPU delegate 失效」而中途切 CPU，那样量到的不是 GPU 的数。
- */
-try {
-    const qs = new URLSearchParams(location.search);
-    const dw = qs.get('detectw');
-    if (dw !== null && Number.isFinite(Number(dw))) CONFIG.gestures.detectInputWidth = Number(dw);
-    if (qs.get('cpufallback') === '0') cpuFallbackTried = true;
-} catch {
-    // 参数解析失败就按默认值走，不能影响识别
-}
-
-// 性能小结默认只写 window.__gesturePerf，不刷控制台；?perf=1 才打日志
-const PERF_LOG = /[?&]perf=1(?:[&#]|$)/.test(location.search);
-
-/* ---------------- 性能采样：detectForVideo / 测光 / 骨架 ----------------
- * 「还是太卡」这种反馈不能靠猜：MediaPipe 的 detectForVideo 是同步调用，
- * 它跑多久，主线程（含渲染帧）就停多久，所以它的 p95 直接决定掉帧。
- * 用固定长度环形缓冲记样，每 240 次推理小结一次，同时挂到
- * window.__gesturePerf，_diag 里的 CDP 脚本可以直接读，不用去翻 console。
- * 每帧成本 = 两次 performance.now() + 一次 Float32Array 写入，可忽略。 */
-const perfWatch = {
-    detect: new Float32Array(240),   // 单次 detectForVideo 耗时（ms）
-    bright: new Float32Array(120),   // 单次亮度采样（drawImage + getImageData）
-    detectN: 0,
-    brightN: 0,
-    windowStart: 0,
-    windowDetects: 0,
-    detectHz: 0,
-    ticks: 0,        // predictWebcam 被调用的次数（rAF 频率）
-    windowTicks: 0,
-    windowTickMark: 0,
-    predictHz: 0,
-};
-
-function perfPush(buf, n, ms) {
-    buf[n % buf.length] = ms;
-}
-
-/** 只在小结时排序/分配，别放进每帧路径。 */
-function perfStats(buf, n) {
-    const len = Math.min(n, buf.length);
-    if (!len) return { p50: 0, p95: 0, max: 0, avg: 0 };
-    const arr = Array.prototype.slice.call(buf, 0, len);
-    arr.sort((a, b) => a - b);
-    let sum = 0;
-    for (let i = 0; i < len; i++) sum += arr[i];
-    return {
-        p50: +arr[Math.floor(len * 0.5)].toFixed(2),
-        p95: +arr[Math.min(len - 1, Math.floor(len * 0.95))].toFixed(2),
-        max: +arr[len - 1].toFixed(2),
-        avg: +(sum / len).toFixed(2),
-    };
-}
-
-function flushPerf() {
-    try {
-        const d = perfStats(perfWatch.detect, perfWatch.detectN);
-        const b = perfStats(perfWatch.bright, perfWatch.brightN);
-        const payload = {
-            detectHz: +perfWatch.detectHz.toFixed(1),
-            predictHz: +perfWatch.predictHz.toFixed(1),
-            maxHz: CONFIG.gestures.detectMaxHz,
-            ticks: perfWatch.ticks,
-            detectN: perfWatch.detectN,
-            detect: d,
-            bright: b,
-            skeleton: skeleton.draws
-                ? { avg: +(skeleton.costSum / skeleton.draws).toFixed(2), last: +skeleton.cost.toFixed(2) }
-                : { avg: 0, last: 0 },
-            delegate: currentDelegate,
-            input: video ? `${video.videoWidth}x${video.videoHeight}` : '0x0',
-            sent: detectFrame.ready && detectFrame.canvas ? `${detectFrame.canvas.width}x${detectFrame.canvas.height}` : 'video',
-            frames: diag.frames,
-        };
-        window.__gesturePerf = payload;
-        // 控制台只在 ?perf=1 时打：默认每 240 次推理（约 10 秒）刷一条会把
-        // 用户 F12 里真正要看的手势诊断淹掉。window.__gesturePerf 一直可读。
-        if (PERF_LOG) console.info('[gesture-perf] ' + JSON.stringify(payload));
-    } catch {
-        // 打点永远不能影响识别
-    }
+// 鼠标左键按住 = 正在拖动视角。指针事件用捕获阶段，避免被 canvas 的 stopPropagation 吃掉。
+let draggingWithPointer = false;
+if (typeof window !== 'undefined') {
+    window.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button === 0) draggingWithPointer = true;
+    }, true);
+    window.addEventListener('pointerup', () => { draggingWithPointer = false; }, true);
+    window.addEventListener('pointercancel', () => { draggingWithPointer = false; }, true);
 }
 
 /* ---------------- 调试回传（本机默认开启，?diag=0 关闭） ----------------
@@ -538,9 +457,6 @@ async function startCamera(deviceId) {
         // 清不掉也无所谓，下面会覆盖
     }
     lastVideoTime = -1;
-    // 换设备/重连后旧的小图作废：尺寸和内容都变了，不能拿上一路的画面测光
-    detectFrame.ready = false;
-    lastDetectAt = 0;
     playWatch.lastTime = 0;
     playWatch.stuck = 0;
     playBlocked = false;
@@ -558,6 +474,9 @@ async function startCamera(deviceId) {
     lumaWatch.since = -1;
     detectGate.slow = false;
     detectGate.last = 0;
+    detectGate.runAt = 0;
+    detectGate.intervalMs = 1000 / (CONFIG.gestures.detectHzIdle || 12);
+    detectGate.hasHand = false;
     gestureState.state = '';
     gestureState.reason = '';
     lastNoHandText = '';
@@ -1086,9 +1005,6 @@ function predictWebcam() {
     // 丢失、ROI 异常），循环就再也排不上队，手势会在余下的整个会话里静默失效。
     requestAnimationFrame(predictWebcam);
 
-    // 循环本身的频率（不是推理频率）：用来区分「rAF 跑得飞快」和「限频没生效」
-    perfWatch.ticks++;
-
     if (!handLandmarker || !video) {
         shipDiag({ stage: 'boot' });
         return;
@@ -1144,27 +1060,12 @@ function predictWebcam() {
 
     lastVideoTime = video.currentTime;
 
-    // 后台标签页（切走 / 最小化 / 被别的窗口盖住）不做推理：既省电，
-    // 也避免回到前台时一口气补跑积压帧，那才是真正的「卡一下」。
-    if (document.hidden) return;
-
-    // 限频：相机 30fps 不等于要推理 30 次。detectForVideo 是同步调用，
-    // 每多跑一次就把渲染帧按住 p50 十几毫秒；26Hz 的响应粒度已经比
-    // 相机出帧更密，再高只是拿帧率换毫秒。
-    const gateNow = performance.now();
-    if (gateNow - lastDetectAt < 1000 / CONFIG.gestures.detectMaxHz) return;
-    lastDetectAt = gateNow;
-
     // 每 20 帧量一次亮度：全黑帧和"太暗"要分开提示，否则用户会一直以为是模型问题
     if (++probe.tick >= CONFIG.gestures.lumaSampleEvery) {
         probe.tick = 0;
-        // 这段里有 drawImage + getImageData：GPU 回读，最贵的一次约 1–3ms，
-        // 单独计时，免得被算进手势推理里说不清。
-        const tBright = performance.now();
         measureBrightness();
         classifyLuma();
         checkFlatFrame();
-        perfPush(perfWatch.bright, perfWatch.brightN++, performance.now() - tBright);
     }
 
     // BLACK_FRAME 下只保留 2fps 检测：黑画面里 HandLandmarker 不可能认出任何东西，
@@ -1175,11 +1076,20 @@ function predictWebcam() {
         detectGate.last = nowMs;
     }
 
+    // 拖动视角时手在鼠标上，没有手势可读：跳过推理，别和 OrbitControls 抢主线程。
+    // （实测：拖动时每帧推理 29ms，帧率从 32 掉到 22）
+    if (draggingWithPointer) return;
+
+    // 识别节流：单次 detectForVideo 约 28–29ms 且同步，每帧都调会把主线程吃满。
+    // 没手 12Hz、检到手 24Hz —— 只影响反应速度，不影响画面。
+    const gateNow = performance.now();
+    if (gateNow - detectGate.runAt < detectGate.intervalMs) return;
+    detectGate.runAt = gateNow;
+
     let result;
     const t0 = performance.now();
     try {
-        // 送缩放后的帧而不是原始 video：上传量 3.7MB → 约 0.9MB
-        result = handLandmarker.detectForVideo(grabDetectFrame(), performance.now());
+        result = handLandmarker.detectForVideo(video, performance.now());
     } catch (err) {
         // 偶发一帧失败无所谓，下一帧再来；连续失败才值得提醒
         if (++consecutiveErrors === ERROR_LIMIT) {
@@ -1188,25 +1098,13 @@ function predictWebcam() {
         }
         return;
     }
-    const detectMs = performance.now() - t0;
-    diag.detectMs = detectMs;
-    // 推理频率与单次耗时：相机 30fps 时 detectHz 应该 ≈30，明显更高说明在跑重复帧
-    perfWatch.windowDetects++;
-    perfPush(perfWatch.detect, perfWatch.detectN++, detectMs);
-    const nowPerf = performance.now();
-    if (!perfWatch.windowStart) {
-        perfWatch.windowStart = nowPerf;
-        perfWatch.windowTickMark = perfWatch.ticks;
-    }
-    const elapsedPerf = nowPerf - perfWatch.windowStart;
-    if (elapsedPerf >= 1000) {
-        perfWatch.detectHz = (perfWatch.windowDetects * 1000) / elapsedPerf;
-        perfWatch.predictHz = ((perfWatch.ticks - perfWatch.windowTickMark) * 1000) / elapsedPerf;
-        perfWatch.windowDetects = 0;
-        perfWatch.windowTickMark = perfWatch.ticks;
-        perfWatch.windowStart = nowPerf;
-    }
-    if (perfWatch.detectN % 240 === 0) flushPerf();
+    diag.detectMs = performance.now() - t0;
+
+    // 自适应节奏：检到手就提频跟踪，手离开就降频省主线程
+    detectGate.hasHand = (result.landmarks?.length ?? 0) > 0;
+    detectGate.intervalMs = 1000 / (detectGate.hasHand
+        ? (CONFIG.gestures.detectHzHand || 24)
+        : (CONFIG.gestures.detectHzIdle || 12));
 
     consecutiveErrors = 0;
     diag.frames++;
@@ -1242,44 +1140,6 @@ function predictWebcam() {
     processGestures(result);
 }
 
-/**
- * 取一帧缩放后的画面送进模型。
- *
- * 摄像头普遍给 1280×720，而 HandLandmarker 的输入是 256×256：不缩直接喂，
- * 每帧都要把 3.7MB 的纹理传进 WebGL 再让模型自己缩，白花一次上传 + 一次
- * 大尺寸重采样。先缩到 CONFIG.gestures.detectInputWidth（默认 640），
- * 上传量降到 1/4，缩放的活儿交给 drawImage（GPU 上是一条极快的 blit）。
- *
- * 相机本身就比上限小的时候原样返回 video，不多一次拷贝。
- */
-function grabDetectFrame() {
-    try {
-        const maxW = CONFIG.gestures.detectInputWidth;
-        const vw = video.videoWidth || 0;
-        const vh = video.videoHeight || 0;
-        if (!maxW || !vw || vw <= maxW) return video;
-
-        const w = maxW;
-        const h = Math.max(2, Math.round((vh * maxW) / vw));
-        if (!detectFrame.canvas) {
-            detectFrame.canvas = document.createElement('canvas');
-            detectFrame.ctx = detectFrame.canvas.getContext('2d', { alpha: false, desynchronized: true });
-        }
-        const c = detectFrame.canvas;
-        if (c.width !== w || c.height !== h) {
-            c.width = w;
-            c.height = h;
-        }
-        if (!detectFrame.ctx) return video;
-        detectFrame.ctx.drawImage(video, 0, 0, w, h);
-        detectFrame.ready = true;
-        return c;
-    } catch {
-        // 缩放失败就退回原视频：宁可贵一点，也不能整条手势链路停摆
-        return video;
-    }
-}
-
 /** 采样当前帧，算平均亮度与对比度（0–255）。 */
 function measureBrightness() {
     if (!probe.canvas) {
@@ -1290,23 +1150,17 @@ function measureBrightness() {
     }
     if (!probe.ctx) return;
     try {
-        // 有缩放帧就从小图取亮度：drawImage(video→48×36) 会触发一次整帧回读，
-        // 从 640×360 的 canvas 取便宜得多。没有小图（相机本来小）才退回 video。
-        const src = detectFrame.ready && detectFrame.canvas ? detectFrame.canvas : video;
-        probe.ctx.drawImage(src, 0, 0, 48, 36);
+        probe.ctx.drawImage(video, 0, 0, 48, 36);
         const { data } = probe.ctx.getImageData(0, 0, 48, 36);
-        // 单趟算 sum 与 sumSq：原来先建 1728 元素的数组再 reduce 两遍，
-        // 每 20 帧就制造一次小垃圾，方差也能由 E[x²]-E[x]² 直接得到。
         let sum = 0;
-        let sumSq = 0;
-        const count = data.length / 4;
+        const values = [];
         for (let i = 0; i < data.length; i += 4) {
             const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            values.push(luma);
             sum += luma;
-            sumSq += luma * luma;
         }
-        const mean = sum / count;
-        const variance = Math.max(0, sumSq / count - mean * mean);
+        const mean = sum / values.length;
+        const variance = values.reduce((acc, v) => acc + (v - mean) ** 2, 0) / values.length;
         probe.mean = mean;
         probe.contrast = Math.sqrt(variance);
         // 关键：没测过光和「测出来是黑的」必须分开。mean 初值是 0，
@@ -1713,11 +1567,11 @@ function firePhotoBurst(now) {
         if (now - photoBurst.lastBurstAt < 500) return false;
         photoBurst.lastBurstAt = now;
         photoBurst.returnedAt = 0;
+        // 每捏一次前进一张：捏 → 松手 → 再捏 = 依次把下一张飞出去
+        const mesh = nextFocusPhoto();
         photoBurst.flying = true;
-        // 不传 index：下一张由 photos.js 的洗牌牌堆统一决定。
-        // 以前这里按 (i+1)%n 顺序递增，同一个「下一张」按钮却是洗牌随机，
-        // 两套顺序互不相认，用户点一下按钮再捏一下就跳了。
-        const payload = {};
+        // 没有照片时不带 index，渲染侧按「当前张」处理
+        const payload = mesh && focusPhotoIndex >= 0 ? { index: focusPhotoIndex } : {};
         dispatchTreeEvent('xmas:photo-burst', payload);
         return true;
     } catch (err) {

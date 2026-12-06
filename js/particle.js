@@ -20,10 +20,10 @@ const PHOTO_CONE_GAP = 1.02;
 const PHOTO_TREE_SCALE_BOOST = 1.30;   // 树上照片比原尺寸放大 30%：1.55 时压到相邻两张，缩一点更透气
 const _invMatrix = new THREE.Matrix4();
 const _camLocal = new THREE.Vector3();
+const _worldPos = new THREE.Vector3();
+const _worldDir = new THREE.Vector3();
 const _tmpDir = new THREE.Vector3();
 const _tmpToCam = new THREE.Vector3();
-// lookAt 要的是世界坐标，而照片的朝向是在 mainGroup 局部空间里算的
-const _tmpLookAt = new THREE.Vector3();
 
 /** FOCUS 模式下被选中照片飞到的位置（世界坐标）。 */
 const FOCUS_WORLD_POS = new THREE.Vector3(0, 2, 35);
@@ -127,9 +127,7 @@ export class Particle {
         //   针叶方块 → 填满整个锥体体积，树才是"实心"的；
         //   装饰球/拐杖糖 → 只贴锥面，一部分钉到螺旋灯串上。
         // 混在一起随机会出现两种毛病：装饰球埋进树心里看不见，针叶浮在表面像纸屑。
-        // 树不再有针叶层：装饰物（雪花、金球、铃铛、冬青、糖果、礼盒）
-        // 自己就是树的本体。只有照片贴锥面、金尘走自己的一套。
-        const isOrnament = this.type !== 'PHOTO' && this.type !== 'DUST';
+        const isOrnament = this.type === 'GOLD_SPHERE' || this.type === 'RED' || this.type === 'CANE';
 
         let t;
         let angle;
@@ -157,10 +155,8 @@ export class Particle {
                 // 掉到雪面上，截图上就是"树底下面还有零散装饰球"。半数的点
                 // 重抛到 8% 以上，底沿立刻收干净，又不至于让底部空一圈。
                 if (t < 0.08 && Math.random() < 0.5) t = 0.08 + Math.random() * 0.92;
-                // 下界钳死：任何装饰物都不许贴到树底或更低。
-                // 0.06 而不是 0.02 —— 树底那一圈半径最大，投影下来会漏到
-                // 树脚线以下几颗，截图上就是"地上还躺着小球"，很不干净。
-                t = Math.max(t, 0.06);
+                // 下界钳死：任何装饰物都不许贴到树底或更低
+                t = Math.max(t, 0.02);
                 angle = Math.random() * Math.PI * 2;
             }
         } else {
@@ -178,28 +174,20 @@ export class Particle {
         if (onGarland) {
             r = rMax * (garlandArm > 0 ? 0.95 : 0.78);
         } else if (isOrnament) {
-            /*
-             * 壳层 + 体积混合：65% 的装饰物落在 0.55~0.99 倍锥半径的壳里，
-             * 35% 用 sqrt(rand) 均匀撒进实心体积。
-             *
-             * 全贴表面会是一层纸壳，侧看中空；全填实心又会让内层的几百个
-             * 实例永远被外层挡住、白烧顶点。按这个比例分配，正面看是密的，
-             * 侧面能看出纵深，内层也不会浪费太多。
-             */
-            const shell = Math.random() < 0.65;
-            r = shell
-                ? rMax * (0.55 + Math.random() * 0.44)
-                : rMax * Math.sqrt(Math.random()) * 0.95;
-            // 底部抖动上限 0.06，且越靠下越收紧 —— 树底要收成一个稳的圆盘
+            // 上限压到 0.95：球自己有半径 0.5，贴到 1.0 就有一半挂在锥面外，
+            // 远看就是"树底一圈飘点"。
+            r = rMax * (0.82 + Math.random() * 0.13);
+            // 底部抖动上限 0.06，且越靠下越收紧 —— 树底要收成一个稳的圆盘。
             r += (Math.random() * 2 - 1) * 0.06 * (1 - Math.min(1, t / 0.25));
         } else {
             r = rMax * Math.sqrt(Math.random()) * 0.97;
         }
 
-        // 底盘收口。原来的 0.55 是为了把"飘在树底的散点"收掉——那时树底是
-        // 一层绿锥，收一收反而干净。现在树底就是装饰物本体，收得太狠会让
-        // 树看起来悬在半空、没有底座。只收 18%，留一个稳的圆盘。
-        const footCollar = 0.82 + 0.18 * Math.min(1, t / 0.18);
+        // 底盘收口。t→0 时锥半径回到 rBase=8，相机只要略高于树心，这个半径 8 的
+        // 大圆盘就会被俯视"摊开"成一条两三百像素高的弧 —— 截图上树底下面那一片
+        // 零散绿锥和彩球，就是同一个圆盘的前沿被投影到了很低的位置，不是真的掉出去。
+        // 底部 18% 内把半径收到 55%，锥底变成一个窄盘，底部立刻收干净。
+        const footCollar = 0.55 + 0.45 * Math.min(1, t / 0.18);
         r *= footCollar;
 
         this.posTree.set(Math.cos(angle) * r, t * h - h / 2, Math.sin(angle) * r);
@@ -305,23 +293,16 @@ export class Particle {
                 // 不取 1.0（纯 billboard）是怕正对相机时像浮在树上的贴纸、
                 // 且相邻照片在树侧面互相穿模 —— 0.72 保留一点贴面感。
                 const p = this.mesh.position;
+                // 照片一律朝「锥面外侧」：法线 = 该点径向（水平方向），不再朝相机偏。
+                // 原来虽然把 _tmpDir 往相机方向 lerp 了 0.92，但 lookAt 收的是世界坐标、
+                // 这里传的是 mainGroup 局部坐标，父级一旋转方向就歪，结果看上去全部朝内、
+                // 只剩背板。改成：径向方向用 mainGroup 的旋转转成世界方向，再加到世界位置上。
                 _tmpDir.set(p.x, 0, p.z);
                 if (_tmpDir.lengthSq() < 1e-6) _tmpDir.set(0, 0, 1);
                 _tmpDir.normalize();
-                _tmpToCam.set(_camLocal.x - p.x, 0, _camLocal.z - p.z);
-                if (_tmpToCam.lengthSq() > 1e-6) {
-                    _tmpToCam.normalize();
-                    _tmpDir.lerp(_tmpToCam, 0.92).normalize();
-                }
-                // lookAt 吃世界坐标，内部再换算回父级局部。p 和 _tmpDir 都在
-                // mainGroup 局部空间：直接传 p + _tmpDir 会被父级的自转再叠一次，
-                // 树转到背面时照片就变成后脑勺朝镜头（看到的是金色背板）。
-                // 这里先换成世界坐标再喂给 lookAt（photos.js:734 同款处理）。
-                _tmpLookAt.copy(p).add(_tmpDir);
-                // 照片必然是 photoMeshGroup 的子级；parent 为空时退回局部坐标，
-                // 宁可朝向偏一点也不让每帧 update 抛异常把整条渲染循环带停。
-                if (this.mesh.parent) _tmpLookAt.applyMatrix4(this.mesh.parent.matrixWorld);
-                this.mesh.lookAt(_tmpLookAt);
+                this.mesh.getWorldPosition(_worldPos);
+                _worldDir.copy(_tmpDir).transformDirection(mainGroup.matrixWorld);
+                this.mesh.lookAt(_worldPos.add(_worldDir));
             } else {
                 const k = damp(1.0, dt);
                 this.mesh.rotation.x = THREE.MathUtils.lerp(this.mesh.rotation.x, 0, k);
@@ -357,8 +338,6 @@ export class Particle {
 
 /** 上一帧实际跑过 update 的粒子数，打点用。 */
 let updatedLastFrame = 0;
-/** 隔帧更新的帧计数（树态下装饰物每两帧才重算一次矩阵，见 updateParticles）。 */
-let treeFrameTick = 0;
 
 export function getUpdatedLastFrame() {
     return updatedLastFrame;
@@ -396,32 +375,14 @@ export function updateParticles(dt, mode, focusTarget) {
     _camLocal.copy(camera.position).applyMatrix4(_invMatrix);
 
     updatedLastFrame = 0;
-
-    /*
-     * 树态下装饰物的位置早在开场动画结束时就已经收敛（lerp 到 posTree 不动了），
-     * 之后每帧真正变化的只有「绕自身 Y 轴的慢自转」（0.5 rad/s）。
-     * 但旧实现每帧仍为 2400 多个粒子重算矩阵、再把整块 instanceMatrix
-     * （2420×16 float ≈ 155KB）重新上传一次 —— 实测 JS 粒子 1.5~1.8ms/帧，
-     * 而摄像头开着时 MediaPipe 的同步推理还要再吃掉二十几毫秒。
-     *
-     * 这里隔帧更新装饰物：自转每帧只转 0.008 rad，隔帧位移 0.004 rad，
-     * 在几像素大的小球上肉眼分辨不出，但 CPU 与上传带宽都直接砍半。
-     * 照片必须每帧更新（要 lookAt 相机），所以单独放行。
-     */
-    const skipDecoThisFrame = mode === 'TREE' && (treeFrameTick++ & 1) === 1;
-
     for (const p of particleSystem) {
         if (skipDust && p.isDust) continue;
-        if (skipDecoThisFrame && p.type !== 'PHOTO') continue;
         p.update(dt, mode, focusTarget);
         updatedLastFrame++;
     }
 
     for (const m of instancedMeshes) {
         if (skipDust && dustMeshes.has(m)) continue;
-        // 隔帧更新时上面根本没改这些实例的矩阵，再置一次 needsUpdate
-        // 只是把同一份数据重新上传一遍，等于白烧 155KB 带宽
-        if (skipDecoThisFrame) continue;
         m.instanceMatrix.needsUpdate = true;
     }
 }
